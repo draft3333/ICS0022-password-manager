@@ -1,6 +1,14 @@
 #include "util.hpp"
 #include <algorithm>
 #include <charconv>
+#include <iostream>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <termios.h>
+#include <unistd.h>
+#endif
 
 namespace spm {
 std::string canonicalizeAccountName(std::string value) {
@@ -100,6 +108,63 @@ std::string readLine(std::istream& input, std::ostream& output, const std::strin
     }
     if (!validTextField(value, 0, maxLen)) throw std::runtime_error("Invalid input");
     return value;
+}
+
+SecureBuffer readSecret(const std::string& prompt, std::size_t maxLen) {
+    std::cout << prompt << std::flush;
+#ifdef _WIN32
+    const HANDLE inputHandle = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD originalMode = 0;
+    if (inputHandle == INVALID_HANDLE_VALUE || !GetConsoleMode(inputHandle, &originalMode)) {
+        throw std::runtime_error("Secure input requires an interactive terminal");
+    }
+    if (!SetConsoleMode(inputHandle, originalMode & ~ENABLE_ECHO_INPUT)) {
+        throw std::runtime_error("Unable to configure secure input");
+    }
+#else
+    termios originalMode{};
+    if (tcgetattr(STDIN_FILENO, &originalMode) != 0) {
+        throw std::runtime_error("Secure input requires an interactive terminal");
+    }
+    termios hiddenMode = originalMode;
+    hiddenMode.c_lflag &= static_cast<tcflag_t>(~ECHO);
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &hiddenMode) != 0) {
+        throw std::runtime_error("Unable to configure secure input");
+    }
+#endif
+
+    SecureBuffer result(maxLen);
+    bool overflow = false;
+    try {
+        char character = 0;
+        while (std::cin.get(character)) {
+            if (character == '\n') break;
+            if (character == '\r') continue;
+            if (result.size() < maxLen) result.pushBack(static_cast<unsigned char>(character));
+            else overflow = true;
+        }
+        sodium_memzero(&character, sizeof(character));
+    } catch (...) {
+#ifdef _WIN32
+        (void)SetConsoleMode(inputHandle, originalMode);
+#else
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalMode);
+#endif
+        throw;
+    }
+#ifdef _WIN32
+    (void)SetConsoleMode(inputHandle, originalMode);
+#else
+    (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &originalMode);
+#endif
+    std::cout << '\n';
+    if (!std::cin && !std::cin.eof()) throw InputClosed();
+    if (std::cin.eof() && result.empty() && !overflow) throw InputClosed();
+    if (overflow || !validTextField({reinterpret_cast<const char*>(result.data()), result.size()}, 0, maxLen)) {
+        result.clear();
+        throw std::runtime_error("Invalid secret input");
+    }
+    return result;
 }
 
 std::optional<std::uint64_t> parseUint64(std::string_view text) {

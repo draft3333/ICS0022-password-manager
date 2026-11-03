@@ -32,6 +32,7 @@ public:
 // For non-secret input only. Oversized lines are drained before rejection.
 std::string readLine(std::istream& input, std::ostream& output,
                      const std::string& prompt, std::size_t maxLen);
+SecureBuffer readSecret(const std::string& prompt, std::size_t maxLen);
 std::optional<std::uint64_t> parseUint64(std::string_view text);
 
 struct Options {

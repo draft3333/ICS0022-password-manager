@@ -1,4 +1,5 @@
 #include "util.hpp"
+#include "vault.hpp"
 #include <sodium.h>
 #include <array>
 #include <iostream>
@@ -6,6 +7,8 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <filesystem>
+#include <fstream>
 
 namespace {
 int checks = 0;
@@ -104,6 +107,34 @@ void cli() {
     check(spm::runFoundationMenu(eof, output) == 0);
     check(output.str().find("Input closed") != std::string::npos);
 }
+struct TemporaryDirectory {
+    std::filesystem::path path;
+    TemporaryDirectory() {
+        path = std::filesystem::temp_directory_path() / ("spm-test-" + std::to_string(randombytes_random()));
+        if (!std::filesystem::create_directory(path)) throw std::runtime_error("Unable to create test directory");
+    }
+    ~TemporaryDirectory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+};
+std::string contents(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+void vaultAuthentication() {
+    TemporaryDirectory temporary;
+    spm::VaultManager vault(temporary.path / "data");
+    const auto password = secret("correct master password");
+    vault.create(password);
+    check(vault.exists());
+    check(vault.unlock(password).has_value());
+    check(!vault.unlock(secret("incorrect master password")).has_value());
+    const auto metadata = contents(temporary.path / "data" / "vault.meta");
+    const auto encryptedVault = contents(temporary.path / "data" / "vault.bin");
+    check(metadata.find("correct master password") == std::string::npos);
+    check(encryptedVault.find("correct master password") == std::string::npos);
+    rejects<std::runtime_error>([&] { vault.create(password); });
+    { std::ofstream corrupt(temporary.path / "data" / "vault.bin", std::ios::binary | std::ios::trunc); corrupt << "broken"; }
+    check(!vault.unlock(password).has_value());
+}
 }
 int main(int argc, char** argv) {
     if (sodium_init() < 0) return 1;
@@ -114,6 +145,7 @@ int main(int argc, char** argv) {
         else if (suite == "memory") memory();
         else if (suite == "input") input();
         else if (suite == "cli") cli();
+        else if (suite == "vault_authentication") vaultAuthentication();
         else throw std::invalid_argument("Unknown suite");
         std::cout << checks << " checks passed.\n";
         return 0;
