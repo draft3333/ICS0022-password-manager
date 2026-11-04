@@ -1,12 +1,19 @@
 #include "vault.hpp"
 
+#include "util.hpp"
+
 #include <array>
+#include <cstdint>
 #include <fstream>
 #include <sodium.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
+#include <utility>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace spm {
 namespace {
@@ -15,6 +22,7 @@ constexpr std::array<unsigned char, 8> VAULT_MAGIC{'S', 'P', 'M', 'V', 'L', 'T',
 constexpr std::string_view VAULT_AD = "SPM-VAULT-1";
 constexpr std::size_t MAX_METADATA_BYTES = 4096;
 constexpr std::size_t MAX_VAULT_BYTES = 1024 * 1024;
+constexpr std::size_t MAX_CREDENTIALS = 1000;
 
 std::string hexEncode(const unsigned char* bytes, std::size_t length) {
     std::string encoded(length * 2 + 1, '\0');
@@ -45,18 +53,47 @@ std::string readBoundedFile(const std::filesystem::path& path, std::size_t maxim
     return bytes;
 }
 
+void protectFileBestEffort(const std::filesystem::path& path) {
+#ifndef _WIN32
+    std::error_code error;
+    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::replace, error);
+    if (error) throw std::runtime_error("Unable to protect vault");
+#else
+    (void)path;
+#endif
+}
+
 void writeNewFile(const std::filesystem::path& path, std::string_view bytes) {
     std::ofstream output(path, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!output) throw std::runtime_error("Unable to create vault");
     output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     output.flush();
     if (!output) throw std::runtime_error("Unable to create vault");
-#ifndef _WIN32
-    std::error_code error;
-    std::filesystem::permissions(path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-                                 std::filesystem::perm_options::replace, error);
-    if (error) throw std::runtime_error("Unable to protect vault");
+    protectFileBestEffort(path);
+}
+
+void replaceFile(const std::filesystem::path& path, std::string_view bytes) {
+    std::array<unsigned char, 8> suffix{};
+    randombytes_buf(suffix.data(), suffix.size());
+    auto temporary = path;
+    temporary += ".tmp-" + hexEncode(suffix.data(), suffix.size());
+    try {
+        writeNewFile(temporary, bytes);
+#ifdef _WIN32
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            throw std::runtime_error("Unable to save vault");
+        }
+#else
+        std::error_code error;
+        std::filesystem::rename(temporary, path, error);
+        if (error) throw std::runtime_error("Unable to save vault");
 #endif
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw;
+    }
 }
 
 SecureBuffer deriveKey(const SecureBuffer& password,
@@ -72,35 +109,132 @@ SecureBuffer deriveKey(const SecureBuffer& password,
     return key;
 }
 
-std::string encryptEmptyVault(const SecureBuffer& key) {
+void appendU32(SecureBuffer& bytes, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        bytes.pushBack(static_cast<unsigned char>((value >> shift) & 0xffU));
+    }
+}
+
+std::uint32_t readU32(const SecureBuffer& bytes, std::size_t& position) {
+    if (position > bytes.size() || bytes.size() - position < 4) throw std::runtime_error("Invalid vault data");
+    std::uint32_t value = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        value |= static_cast<std::uint32_t>(bytes.data()[position++]) << shift;
+    }
+    return value;
+}
+
+void appendBytes(SecureBuffer& output, std::string_view text) {
+    for (const auto character : text) output.pushBack(static_cast<unsigned char>(character));
+}
+
+void appendBytes(SecureBuffer& output, const SecureBuffer& text) {
+    for (std::size_t index = 0; index < text.size(); ++index) output.pushBack(text.data()[index]);
+}
+
+std::string readText(const SecureBuffer& input, std::size_t& position, std::size_t maximum) {
+    const auto length = readU32(input, position);
+    if (length > maximum || position > input.size() || input.size() - position < length) {
+        throw std::runtime_error("Invalid vault data");
+    }
+    std::string value(reinterpret_cast<const char*>(input.data() + position), length);
+    position += length;
+    if (!validTextField(value, 1, maximum)) throw std::runtime_error("Invalid vault data");
+    return value;
+}
+
+SecureBuffer readSecret(const SecureBuffer& input, std::size_t& position) {
+    const auto length = readU32(input, position);
+    if (length == 0 || length > MAX_CREDENTIAL_PASSWORD || position > input.size() || input.size() - position < length) {
+        throw std::runtime_error("Invalid vault data");
+    }
+    SecureBuffer value(length);
+    for (std::size_t index = 0; index < length; ++index) value.pushBack(input.data()[position++]);
+    if (!validCredentialPassword(value)) throw std::runtime_error("Invalid vault data");
+    return value;
+}
+
+SecureBuffer serialize(const VaultSession& session) {
+    if (session.credentials.size() > MAX_CREDENTIALS) throw std::runtime_error("Too many credentials");
+    std::size_t total = 4;
+    for (const auto& credential : session.credentials) {
+        if (!validTextField(credential.service, 1, MAX_SERVICE) || !validTextField(credential.login, 1, MAX_LOGIN) ||
+            !validCredentialPassword(credential.password)) {
+            throw std::runtime_error("Invalid credential");
+        }
+        const auto fieldSize = 12 + credential.service.size() + credential.login.size() + credential.password.size();
+        if (fieldSize > MAX_VAULT_BYTES - total) throw std::runtime_error("Vault is too large");
+        total += fieldSize;
+    }
+    SecureBuffer plaintext(total);
+    appendU32(plaintext, static_cast<std::uint32_t>(session.credentials.size()));
+    for (const auto& credential : session.credentials) {
+        appendU32(plaintext, static_cast<std::uint32_t>(credential.service.size()));
+        appendBytes(plaintext, credential.service);
+        appendU32(plaintext, static_cast<std::uint32_t>(credential.login.size()));
+        appendBytes(plaintext, credential.login);
+        appendU32(plaintext, static_cast<std::uint32_t>(credential.password.size()));
+        appendBytes(plaintext, credential.password);
+    }
+    return plaintext;
+}
+
+std::vector<Credential> parseCredentials(const SecureBuffer& plaintext) {
+    std::size_t position = 0;
+    const auto count = readU32(plaintext, position);
+    if (count > MAX_CREDENTIALS) throw std::runtime_error("Invalid vault data");
+    std::vector<Credential> credentials;
+    credentials.reserve(count);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        Credential credential;
+        credential.service = readText(plaintext, position, MAX_SERVICE);
+        credential.login = readText(plaintext, position, MAX_LOGIN);
+        credential.password = readSecret(plaintext, position);
+        credentials.push_back(std::move(credential));
+    }
+    if (position != plaintext.size()) throw std::runtime_error("Invalid vault data");
+    return credentials;
+}
+
+std::string encryptPayload(const SecureBuffer& plaintext, const SecureBuffer& key) {
     std::array<unsigned char, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
     randombytes_buf(nonce.data(), nonce.size());
-    std::array<unsigned char, crypto_aead_xchacha20poly1305_ietf_ABYTES> ciphertext{};
+    std::string ciphertext(plaintext.size() + crypto_aead_xchacha20poly1305_ietf_ABYTES, '\0');
     unsigned long long length = 0;
-    if (crypto_aead_xchacha20poly1305_ietf_encrypt(ciphertext.data(), &length, nullptr, 0,
-            reinterpret_cast<const unsigned char*>(VAULT_AD.data()), VAULT_AD.size(), nullptr,
-            nonce.data(), key.data()) != 0 || length != ciphertext.size()) {
-        throw std::runtime_error("Unable to create vault");
+    if (crypto_aead_xchacha20poly1305_ietf_encrypt(reinterpret_cast<unsigned char*>(ciphertext.data()), &length,
+            plaintext.data(), static_cast<unsigned long long>(plaintext.size()),
+            reinterpret_cast<const unsigned char*>(VAULT_AD.data()), VAULT_AD.size(), nullptr, nonce.data(), key.data()) != 0 ||
+        length != ciphertext.size()) {
+        sodium_memzero(ciphertext.data(), ciphertext.size());
+        throw std::runtime_error("Unable to encrypt vault");
     }
     std::string bytes;
     bytes.reserve(VAULT_MAGIC.size() + nonce.size() + ciphertext.size());
     bytes.append(reinterpret_cast<const char*>(VAULT_MAGIC.data()), VAULT_MAGIC.size());
     bytes.append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
-    bytes.append(reinterpret_cast<const char*>(ciphertext.data()), ciphertext.size());
+    bytes.append(ciphertext);
     sodium_memzero(ciphertext.data(), ciphertext.size());
     return bytes;
 }
 
-bool decryptAndVerifyEmptyVault(std::string_view bytes, const SecureBuffer& key) {
-    constexpr std::size_t expectedSize = VAULT_MAGIC.size() + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + crypto_aead_xchacha20poly1305_ietf_ABYTES;
-    if (bytes.size() != expectedSize || sodium_memcmp(bytes.data(), VAULT_MAGIC.data(), VAULT_MAGIC.size()) != 0) return false;
+SecureBuffer decryptPayload(std::string_view bytes, const SecureBuffer& key) {
+    const auto minimumSize = VAULT_MAGIC.size() + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + crypto_aead_xchacha20poly1305_ietf_ABYTES;
+    if (bytes.size() < minimumSize || sodium_memcmp(bytes.data(), VAULT_MAGIC.data(), VAULT_MAGIC.size()) != 0) {
+        throw std::runtime_error("Invalid vault data");
+    }
     const auto* nonce = reinterpret_cast<const unsigned char*>(bytes.data() + VAULT_MAGIC.size());
     const auto* ciphertext = nonce + crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
-    std::array<unsigned char, 1> plaintext{};
+    const auto ciphertextLength = bytes.size() - VAULT_MAGIC.size() - crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
+    SecureBuffer plaintext(ciphertextLength - crypto_aead_xchacha20poly1305_ietf_ABYTES);
     unsigned long long length = 0;
-    return crypto_aead_xchacha20poly1305_ietf_decrypt(plaintext.data(), &length, nullptr, ciphertext,
-        crypto_aead_xchacha20poly1305_ietf_ABYTES,
-        reinterpret_cast<const unsigned char*>(VAULT_AD.data()), VAULT_AD.size(), nonce, key.data()) == 0 && length == 0;
+    if (crypto_aead_xchacha20poly1305_ietf_decrypt(plaintext.data(), &length, nullptr, ciphertext,
+            static_cast<unsigned long long>(ciphertextLength),
+            reinterpret_cast<const unsigned char*>(VAULT_AD.data()), VAULT_AD.size(), nonce, key.data()) != 0 ||
+        length > plaintext.capacity()) {
+        throw std::runtime_error("Invalid vault data");
+    }
+    plaintext.setSize(static_cast<std::size_t>(length));
+    return plaintext;
 }
 } // namespace
 
@@ -123,8 +257,10 @@ void VaultManager::create(const SecureBuffer& masterPassword) {
             crypto_pwhash_MEMLIMIT_INTERACTIVE, crypto_pwhash_ALG_ARGON2ID13) != 0) {
         throw std::runtime_error("Unable to create vault");
     }
-    auto key = deriveKey(masterPassword, salt);
-    auto vault = encryptEmptyVault(key);
+    VaultSession session;
+    session.key = deriveKey(masterPassword, salt);
+    auto plaintext = serialize(session);
+    auto vault = encryptPayload(plaintext, session.key);
     const std::string metadata = std::string(METADATA_MAGIC) + "\n" + hexEncode(salt.data(), salt.size()) + "\n" + verifier.data() + "\n";
     try {
         writeNewFile(vaultPath(), vault);
@@ -138,7 +274,7 @@ void VaultManager::create(const SecureBuffer& masterPassword) {
     sodium_memzero(verifier.data(), verifier.size());
 }
 
-std::optional<SecureBuffer> VaultManager::unlock(const SecureBuffer& masterPassword) const {
+std::optional<VaultSession> VaultManager::unlock(const SecureBuffer& masterPassword) const {
     try {
         auto metadata = readBoundedFile(metadataPath(), MAX_METADATA_BYTES);
         const auto first = metadata.find('\n');
@@ -156,16 +292,30 @@ std::optional<SecureBuffer> VaultManager::unlock(const SecureBuffer& masterPassw
             throw std::runtime_error("Vault unavailable");
         }
         sodium_memzero(verifier.data(), verifier.size());
-        auto key = deriveKey(masterPassword, salt);
+        VaultSession session;
+        session.key = deriveKey(masterPassword, salt);
         auto vault = readBoundedFile(vaultPath(), MAX_VAULT_BYTES);
-        const bool valid = decryptAndVerifyEmptyVault(vault, key);
+        auto plaintext = decryptPayload(vault, session.key);
+        session.credentials = parseCredentials(plaintext);
         sodium_memzero(vault.data(), vault.size());
         sodium_memzero(metadata.data(), metadata.size());
-        if (!valid) return std::nullopt;
-        return key;
+        return session;
     } catch (const std::exception&) {
         return std::nullopt;
     }
+}
+
+void VaultManager::save(const VaultSession& session) const {
+    if (session.key.size() != crypto_aead_xchacha20poly1305_ietf_KEYBYTES) throw std::runtime_error("Invalid session");
+    auto plaintext = serialize(session);
+    auto vault = encryptPayload(plaintext, session.key);
+    try {
+        replaceFile(vaultPath(), vault);
+    } catch (...) {
+        sodium_memzero(vault.data(), vault.size());
+        throw;
+    }
+    sodium_memzero(vault.data(), vault.size());
 }
 
 } // namespace spm

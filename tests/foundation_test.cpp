@@ -26,6 +26,9 @@ spm::SecureBuffer secret(std::string_view text) {
     for (unsigned char ch : text) value.pushBack(ch);
     return value;
 }
+bool sameSecret(const spm::SecureBuffer& value, std::string_view expected) {
+    return value.size() == expected.size() && sodium_memcmp(value.data(), expected.data(), expected.size()) == 0;
+}
 void validation() {
     check(spm::validAccountName(spm::canonicalizeAccountName("ALIce_01")));
     for (auto text : {"ab", "../alice", "con", "con.txt", "lpt1", "a/b", "a\\b", "a..b"})
@@ -125,12 +128,28 @@ void vaultAuthentication() {
     const auto password = secret("correct master password");
     vault.create(password);
     check(vault.exists());
-    check(vault.unlock(password).has_value());
+    auto session = vault.unlock(password);
+    check(session.has_value());
+    check(session->credentials.empty());
     check(!vault.unlock(secret("incorrect master password")).has_value());
+    spm::Credential credential;
+    credential.service = "example.com";
+    credential.login = "alice@example.com";
+    credential.password = secret("credential password 123");
+    session->credentials.push_back(std::move(credential));
+    vault.save(*session);
     const auto metadata = contents(temporary.path / "data" / "vault.meta");
     const auto encryptedVault = contents(temporary.path / "data" / "vault.bin");
-    check(metadata.find("correct master password") == std::string::npos);
-    check(encryptedVault.find("correct master password") == std::string::npos);
+    for (const auto plaintext : {"correct master password", "example.com", "alice@example.com", "credential password 123"}) {
+        check(metadata.find(plaintext) == std::string::npos);
+        check(encryptedVault.find(plaintext) == std::string::npos);
+    }
+    auto reopened = vault.unlock(password);
+    check(reopened.has_value());
+    check(reopened->credentials.size() == 1);
+    check(reopened->credentials[0].service == "example.com");
+    check(reopened->credentials[0].login == "alice@example.com");
+    check(sameSecret(reopened->credentials[0].password, "credential password 123"));
     rejects<std::runtime_error>([&] { vault.create(password); });
     { std::ofstream corrupt(temporary.path / "data" / "vault.bin", std::ios::binary | std::ios::trunc); corrupt << "broken"; }
     check(!vault.unlock(password).has_value());

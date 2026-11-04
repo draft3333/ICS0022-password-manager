@@ -4,27 +4,61 @@
 #include <exception>
 #include <iostream>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
-void runUnlockedMenu() {
+void listCredentials(const spm::VaultSession& session) {
+    if (session.credentials.empty()) {
+        std::cout << "No credentials saved.\n";
+        return;
+    }
+    for (std::size_t index = 0; index < session.credentials.size(); ++index) {
+        const auto& credential = session.credentials[index];
+        std::cout << (index + 1) << ". " << credential.service << " — " << credential.login << '\n';
+    }
+}
+
+void runUnlockedMenu(spm::VaultManager& vault, spm::VaultSession& session) {
     while (true) {
         try {
-            const auto choice = spm::parseUint64(spm::readLine(std::cin, std::cout, "\n1. Vault status\n0. Lock vault\nChoose: ", 16));
+            const auto choice = spm::parseUint64(spm::readLine(std::cin, std::cout,
+                "\n1. List credentials\n2. Add credential\n0. Lock vault\nChoose: ", 16));
             if (choice && *choice == 0) {
                 std::cout << "Vault locked.\n";
                 return;
             }
             if (choice && *choice == 1) {
-                std::cout << "Vault unlocked. Credential management will be added next.\n";
+                listCredentials(session);
+            } else if (choice && *choice == 2) {
+                auto service = spm::readLine(std::cin, std::cout, "Service: ", spm::MAX_SERVICE);
+                auto login = spm::readLine(std::cin, std::cout, "Login: ", spm::MAX_LOGIN);
+                auto password = spm::readSecret("Credential password: ", spm::MAX_CREDENTIAL_PASSWORD);
+                if (!spm::validTextField(service, 1, spm::MAX_SERVICE) || !spm::validTextField(login, 1, spm::MAX_LOGIN) ||
+                    !spm::validCredentialPassword(password)) {
+                    std::cout << "Credential fields are invalid.\n";
+                    continue;
+                }
+                spm::Credential credential;
+                credential.service = std::move(service);
+                credential.login = std::move(login);
+                credential.password = std::move(password);
+                session.credentials.push_back(std::move(credential));
+                try {
+                    vault.save(session);
+                    std::cout << "Credential saved.\n";
+                } catch (const std::exception&) {
+                    session.credentials.pop_back();
+                    std::cout << "Unable to save credential.\n";
+                }
             } else {
-                std::cout << "Invalid choice. Enter 0 or 1.\n";
+                std::cout << "Invalid choice. Enter 0, 1 or 2.\n";
             }
         } catch (const spm::InputClosed&) {
             std::cout << "\nInput closed. Vault locked.\n";
             return;
         } catch (const std::runtime_error&) {
-            std::cout << "Invalid input. Enter 0 or 1.\n";
+            std::cout << "Invalid input. Enter 0, 1 or 2.\n";
         }
     }
 }
@@ -49,12 +83,13 @@ int runApplication(const std::filesystem::path& dataDirectory) {
                 std::cout << "Vault created.\n";
             } else if (choice && *choice == 2) {
                 auto password = spm::readSecret("Master password: ", spm::MAX_MASTER_PASSWORD);
-                const auto key = vault.unlock(password);
-                if (!key) {
+                auto session = vault.unlock(password);
+                if (!session) {
                     std::cout << "Unable to unlock vault.\n";
                     continue;
                 }
-                runUnlockedMenu();
+                runUnlockedMenu(vault, *session);
+                session->key.clear();
             } else {
                 std::cout << "Invalid choice. Enter 0, 1 or 2.\n";
             }
