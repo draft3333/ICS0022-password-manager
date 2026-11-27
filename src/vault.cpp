@@ -64,6 +64,17 @@ void protectFileBestEffort(const std::filesystem::path& path) {
 #endif
 }
 
+void protectDirectory(const std::filesystem::path& path) {
+#ifndef _WIN32
+    std::error_code error;
+    std::filesystem::permissions(path, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, error);
+    if (error) throw std::runtime_error("Unable to protect vault");
+#else
+    (void)path;
+#endif
+}
+
 void writeNewFile(const std::filesystem::path& path, std::string_view bytes) {
     std::ofstream output(path, std::ios::binary | std::ios::out | std::ios::trunc);
     if (!output) throw std::runtime_error("Unable to create vault");
@@ -157,10 +168,19 @@ SecureBuffer readSecret(const SecureBuffer& input, std::size_t& position) {
 SecureBuffer serialize(const VaultSession& session) {
     if (session.credentials.size() > MAX_CREDENTIALS) throw std::runtime_error("Too many credentials");
     std::size_t total = 4;
-    for (const auto& credential : session.credentials) {
+    for (std::size_t index = 0; index < session.credentials.size(); ++index) {
+        const auto& credential = session.credentials[index];
         if (!validTextField(credential.service, 1, MAX_SERVICE) || !validTextField(credential.login, 1, MAX_LOGIN) ||
             !validCredentialPassword(credential.password)) {
             throw std::runtime_error("Invalid credential");
+        }
+        for (std::size_t previous = 0; previous < index; ++previous) {
+            const auto& other = session.credentials[previous];
+            if (credential.service == other.service && credential.login == other.login &&
+                credential.password.size() == other.password.size() &&
+                sodium_memcmp(credential.password.data(), other.password.data(), credential.password.size()) == 0) {
+                throw std::runtime_error("Duplicate credential");
+            }
         }
         const auto fieldSize = 12 + credential.service.size() + credential.login.size() + credential.password.size();
         if (fieldSize > MAX_VAULT_BYTES - total) throw std::runtime_error("Vault is too large");
@@ -240,15 +260,47 @@ SecureBuffer decryptPayload(std::string_view bytes, const SecureBuffer& key) {
 
 VaultManager::VaultManager(std::filesystem::path dataDirectory) : dataDirectory_(std::move(dataDirectory)) {}
 
-std::filesystem::path VaultManager::metadataPath() const { return dataDirectory_ / "vault.meta"; }
-std::filesystem::path VaultManager::vaultPath() const { return dataDirectory_ / "vault.bin"; }
-bool VaultManager::exists() const { return std::filesystem::exists(metadataPath()) || std::filesystem::exists(vaultPath()); }
+std::filesystem::path VaultManager::accountDirectory(std::string_view account) const {
+    if (!validAccountName(account)) throw std::invalid_argument("Invalid account");
+    return dataDirectory_ / "accounts" / std::string(account);
+}
 
-void VaultManager::create(const SecureBuffer& masterPassword) {
-    if (exists()) throw std::runtime_error("A vault already exists");
-    if (!std::filesystem::create_directories(dataDirectory_) && !std::filesystem::is_directory(dataDirectory_)) {
+std::filesystem::path VaultManager::metadataPath(std::string_view account) const {
+    return accountDirectory(account) / "vault.meta";
+}
+
+std::filesystem::path VaultManager::vaultPath(std::string_view account) const {
+    return accountDirectory(account) / "vault.bin";
+}
+
+bool VaultManager::exists(std::string_view account) const {
+    try {
+        return std::filesystem::exists(metadataPath(account)) || std::filesystem::exists(vaultPath(account));
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool VaultManager::isAvailable(std::string_view account) const {
+    try {
+        std::error_code error;
+        const bool metadataAvailable = std::filesystem::is_regular_file(metadataPath(account), error) && !error;
+        error.clear();
+        const bool vaultAvailable = std::filesystem::is_regular_file(vaultPath(account), error) && !error;
+        return metadataAvailable && vaultAvailable;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+void VaultManager::create(std::string_view account, const SecureBuffer& masterPassword) {
+    if (exists(account)) throw std::runtime_error("A vault already exists");
+    const auto directory = accountDirectory(account);
+    if (!std::filesystem::create_directories(directory) && !std::filesystem::is_directory(directory)) {
         throw std::runtime_error("Unable to create data directory");
     }
+    protectDirectory(dataDirectory_ / "accounts");
+    protectDirectory(directory);
     std::array<unsigned char, crypto_pwhash_SALTBYTES> salt{};
     randombytes_buf(salt.data(), salt.size());
     std::array<char, crypto_pwhash_STRBYTES> verifier{};
@@ -263,8 +315,8 @@ void VaultManager::create(const SecureBuffer& masterPassword) {
     auto vault = encryptPayload(plaintext, session.key);
     const std::string metadata = std::string(METADATA_MAGIC) + "\n" + hexEncode(salt.data(), salt.size()) + "\n" + verifier.data() + "\n";
     try {
-        writeNewFile(vaultPath(), vault);
-        writeNewFile(metadataPath(), metadata);
+        writeNewFile(vaultPath(account), vault);
+        writeNewFile(metadataPath(account), metadata);
     } catch (...) {
         sodium_memzero(vault.data(), vault.size());
         sodium_memzero(verifier.data(), verifier.size());
@@ -274,9 +326,9 @@ void VaultManager::create(const SecureBuffer& masterPassword) {
     sodium_memzero(verifier.data(), verifier.size());
 }
 
-std::optional<VaultSession> VaultManager::unlock(const SecureBuffer& masterPassword) const {
+std::optional<VaultSession> VaultManager::unlock(std::string_view account, const SecureBuffer& masterPassword) const {
     try {
-        auto metadata = readBoundedFile(metadataPath(), MAX_METADATA_BYTES);
+        auto metadata = readBoundedFile(metadataPath(account), MAX_METADATA_BYTES);
         const auto first = metadata.find('\n');
         const auto second = first == std::string::npos ? std::string::npos : metadata.find('\n', first + 1);
         const auto third = second == std::string::npos ? std::string::npos : metadata.find('\n', second + 1);
@@ -293,8 +345,9 @@ std::optional<VaultSession> VaultManager::unlock(const SecureBuffer& masterPassw
         }
         sodium_memzero(verifier.data(), verifier.size());
         VaultSession session;
+        session.account = std::string(account);
         session.key = deriveKey(masterPassword, salt);
-        auto vault = readBoundedFile(vaultPath(), MAX_VAULT_BYTES);
+        auto vault = readBoundedFile(vaultPath(account), MAX_VAULT_BYTES);
         auto plaintext = decryptPayload(vault, session.key);
         session.credentials = parseCredentials(plaintext);
         sodium_memzero(vault.data(), vault.size());
@@ -306,11 +359,13 @@ std::optional<VaultSession> VaultManager::unlock(const SecureBuffer& masterPassw
 }
 
 void VaultManager::save(const VaultSession& session) const {
-    if (session.key.size() != crypto_aead_xchacha20poly1305_ietf_KEYBYTES) throw std::runtime_error("Invalid session");
+    if (session.key.size() != crypto_aead_xchacha20poly1305_ietf_KEYBYTES || !validAccountName(session.account)) {
+        throw std::runtime_error("Invalid session");
+    }
     auto plaintext = serialize(session);
     auto vault = encryptPayload(plaintext, session.key);
     try {
-        replaceFile(vaultPath(), vault);
+        replaceFile(vaultPath(session.account), vault);
     } catch (...) {
         sodium_memzero(vault.data(), vault.size());
         throw;

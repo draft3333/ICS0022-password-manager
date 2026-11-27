@@ -80,4 +80,4 @@ The exact field layout and whether metadata will live in the vault or in a separ
 - Decide how passwords will be retrieved, including any clipboard handling.
 - Design safe saving, failure handling and session locking.
 - Review and maintain the [completed initial threat model](threat-model.md) as the design develops.
-- Verify the [planned build and run instructions](../README.md#planned-build-and-run) once the initial application is runnable.
+- Verify the [build and test instructions](../README.md#build-and-test) once the initial application is runnable.

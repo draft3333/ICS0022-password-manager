@@ -42,6 +42,10 @@ void validation() {
     check(spm::validMasterPassword(secret(std::string(128, 'x'))));
     check(!spm::validMasterPassword(secret(std::string(129, 'x'))));
     check(!spm::validCredentialPassword(spm::SecureBuffer{}));
+    check(spm::validCredentialPassword(secret("$(not-a-command); && | `text`")));
+    check(spm::validCredentialPassword(secret(std::string(256, 'p'))));
+    check(!spm::validCredentialPassword(secret(std::string(257, 'p'))));
+    check(spm::validCredentialPassword(secret("password-\xf0\x9f\x94\x90")));
     check(spm::parseUint64("18446744073709551615").has_value());
     for (auto text : {"", "-1", "+1", "1x", " 1", "18446744073709551616"})
         check(!spm::parseUint64(text));
@@ -70,6 +74,7 @@ void memory() {
     empty.clear();
     empty.setSize(0);
     check(empty.empty());
+    check(!spm::copySecretToClipboard(empty));
 }
 void input() {
     std::ostringstream output;
@@ -100,6 +105,10 @@ void cli() {
     rejects<std::invalid_argument>([&] { spm::parseOptions(empty); });
     const std::array<std::string_view, 2> control{"--data-dir", "bad\npath"};
     rejects<std::invalid_argument>([&] { spm::parseOptions(control); });
+    for (const auto unsafe : {"../data", "data/other", "data\\other", "C:\\vault", ".", ".."}) {
+        const std::array<std::string_view, 2> unsafePath{"--data-dir", unsafe};
+        rejects<std::invalid_argument>([&] { spm::parseOptions(unsafePath); });
+    }
     std::istringstream menu("test-only-secret\n" + std::string(64, 'x') + "\n1\n0\n");
     std::ostringstream output;
     check(spm::runFoundationMenu(menu, output) == 0);
@@ -125,34 +134,75 @@ std::string contents(const std::filesystem::path& path) {
 void vaultAuthentication() {
     TemporaryDirectory temporary;
     spm::VaultManager vault(temporary.path / "data");
+    constexpr std::string_view account = "alice_01";
     const auto password = secret("correct master password");
-    vault.create(password);
-    check(vault.exists());
-    auto session = vault.unlock(password);
+    vault.create(account, password);
+    check(vault.exists(account));
+    check(vault.isAvailable(account));
+    auto session = vault.unlock(account, password);
     check(session.has_value());
+    check(session->account == account);
     check(session->credentials.empty());
-    check(!vault.unlock(secret("incorrect master password")).has_value());
+    check(!vault.unlock(account, secret("incorrect master password")).has_value());
     spm::Credential credential;
     credential.service = "example.com";
     credential.login = "alice@example.com";
     credential.password = secret("credential password 123");
     session->credentials.push_back(std::move(credential));
     vault.save(*session);
-    const auto metadata = contents(temporary.path / "data" / "vault.meta");
-    const auto encryptedVault = contents(temporary.path / "data" / "vault.bin");
+    const auto metadata = contents(temporary.path / "data" / "accounts" / "alice_01" / "vault.meta");
+    const auto encryptedVault = contents(temporary.path / "data" / "accounts" / "alice_01" / "vault.bin");
     for (const auto plaintext : {"correct master password", "example.com", "alice@example.com", "credential password 123"}) {
         check(metadata.find(plaintext) == std::string::npos);
         check(encryptedVault.find(plaintext) == std::string::npos);
     }
-    auto reopened = vault.unlock(password);
+    auto reopened = vault.unlock(account, password);
     check(reopened.has_value());
     check(reopened->credentials.size() == 1);
     check(reopened->credentials[0].service == "example.com");
     check(reopened->credentials[0].login == "alice@example.com");
     check(sameSecret(reopened->credentials[0].password, "credential password 123"));
-    rejects<std::runtime_error>([&] { vault.create(password); });
-    { std::ofstream corrupt(temporary.path / "data" / "vault.bin", std::ios::binary | std::ios::trunc); corrupt << "broken"; }
-    check(!vault.unlock(password).has_value());
+    rejects<std::runtime_error>([&] { vault.create(account, password); });
+    rejects<std::runtime_error>([&] { vault.create(spm::canonicalizeAccountName("ALICE_01"), password); });
+    rejects<std::invalid_argument>([&] { vault.create("../other", password); });
+
+    spm::Credential duplicate;
+    duplicate.service = "example.com";
+    duplicate.login = "alice@example.com";
+    duplicate.password = secret("credential password 123");
+    session->credentials.push_back(std::move(duplicate));
+    rejects<std::runtime_error>([&] { vault.save(*session); });
+    session->credentials.pop_back();
+
+    const auto otherPassword = secret("another master password");
+    vault.create("bob_02", otherPassword);
+    auto otherSession = vault.unlock("bob_02", otherPassword);
+    check(otherSession.has_value() && otherSession->credentials.empty());
+    check(!vault.unlock("bob_02", password).has_value());
+
+    { std::ofstream corrupt(temporary.path / "data" / "accounts" / "alice_01" / "vault.bin", std::ios::binary | std::ios::trunc); corrupt << "broken"; }
+    check(!vault.unlock(account, password).has_value());
+
+    TemporaryDirectory deletedVault;
+    spm::VaultManager deletionManager(deletedVault.path / "data");
+    deletionManager.create("delete_me", password);
+    check(deletionManager.isAvailable("delete_me"));
+    std::filesystem::remove(deletedVault.path / "data" / "accounts" / "delete_me" / "vault.bin");
+    check(!deletionManager.isAvailable("delete_me"));
+    check(!deletionManager.unlock("delete_me", password).has_value());
+}
+void logging() {
+    TemporaryDirectory temporary;
+    spm::writeAuditEvent(temporary.path, "vault_created");
+    spm::writeAuditEvent(temporary.path, "credential_added");
+    spm::writeAuditEvent(temporary.path, "password_copy_succeeded");
+    spm::writeAuditEvent(temporary.path, "not-an-allowed-event");
+    const auto audit = contents(temporary.path / "audit.log");
+    check(audit.find("\"timestamp_unix\":") != std::string::npos);
+    check(audit.find("\"event\":\"vault_created\"") != std::string::npos);
+    check(audit.find("\"event\":\"password_copy_succeeded\"") != std::string::npos);
+    check(audit.find("credential password 123") == std::string::npos);
+    check(audit.find("correct master password") == std::string::npos);
 }
 }
 int main(int argc, char** argv) {
@@ -165,6 +215,7 @@ int main(int argc, char** argv) {
         else if (suite == "input") input();
         else if (suite == "cli") cli();
         else if (suite == "vault_authentication") vaultAuthentication();
+        else if (suite == "logging") logging();
         else throw std::invalid_argument("Unknown suite");
         std::cout << checks << " checks passed.\n";
         return 0;

@@ -2,6 +2,7 @@
 #include "secure_buffer.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <istream>
 #include <optional>
 #include <ostream>
@@ -20,6 +21,7 @@ constexpr std::size_t MAX_NOTES = 1024;
 
 std::string canonicalizeAccountName(std::string value);
 bool validAccountName(std::string_view value);
+bool validStorageDirectoryName(std::string_view value);
 bool validTextField(std::string_view value, std::size_t minLen, std::size_t maxLen);
 bool validMasterPassword(const SecureBuffer& value);
 bool validCredentialPassword(const SecureBuffer& value);
@@ -33,6 +35,10 @@ public:
 std::string readLine(std::istream& input, std::ostream& output,
                      const std::string& prompt, std::size_t maxLen);
 SecureBuffer readSecret(const std::string& prompt, std::size_t maxLen);
+// Copies a secret only after explicit caller authorization. It never writes the
+// secret to terminal output or the audit log. Returns false when no supported
+// clipboard bridge is available.
+bool copySecretToClipboard(const SecureBuffer& secret) noexcept;
 std::optional<std::uint64_t> parseUint64(std::string_view text);
 
 struct Options {
@@ -41,5 +47,8 @@ struct Options {
 };
 
 Options parseOptions(std::span<const std::string_view> arguments);
+// Writes a fixed-schema, secret-free security event. Logging failure never exposes
+// internal error details to callers.
+void writeAuditEvent(const std::filesystem::path& dataDirectory, std::string_view event) noexcept;
 int runFoundationMenu(std::istream& input, std::ostream& output);
 }

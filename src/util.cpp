@@ -1,6 +1,9 @@
 #include "util.hpp"
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <iostream>
 
 #ifdef _WIN32
@@ -34,6 +37,15 @@ bool validAccountName(std::string_view value) {
         const unsigned char uc = static_cast<unsigned char>(c);
         return (uc >= 'a' && uc <= 'z') ||
                (uc >= '0' && uc <= '9') || c == '_' || c == '-' || c == '.';
+    });
+}
+
+bool validStorageDirectoryName(std::string_view value) {
+    if (value.empty() || value.size() > 64 || value == "." || value == "..") return false;
+    return std::all_of(value.begin(), value.end(), [](char c) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        return (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
+               (uc >= '0' && uc <= '9') || c == '_' || c == '-' || c == '.' || c == ' ';
     });
 }
 
@@ -167,6 +179,81 @@ SecureBuffer readSecret(const std::string& prompt, std::size_t maxLen) {
     return result;
 }
 
+bool copySecretToClipboard(const SecureBuffer& secret) noexcept {
+    if (secret.empty()) return false;
+#ifdef _WIN32
+    try {
+        const auto inputLength = static_cast<int>(secret.size());
+        const int wideLength = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(secret.data()), inputLength, nullptr, 0);
+        if (wideLength <= 0) return false;
+        const auto bytes = (static_cast<std::size_t>(wideLength) + 1U) * sizeof(wchar_t);
+        HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (memory == nullptr) return false;
+        auto* text = static_cast<wchar_t*>(GlobalLock(memory));
+        if (text == nullptr) {
+            GlobalFree(memory);
+            return false;
+        }
+        const int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            reinterpret_cast<const char*>(secret.data()), inputLength, text, wideLength);
+        if (converted != wideLength) {
+            sodium_memzero(text, bytes);
+            GlobalUnlock(memory);
+            GlobalFree(memory);
+            return false;
+        }
+        text[wideLength] = L'\0';
+        GlobalUnlock(memory);
+        if (!OpenClipboard(nullptr)) {
+            text = static_cast<wchar_t*>(GlobalLock(memory));
+            if (text != nullptr) {
+                sodium_memzero(text, bytes);
+                GlobalUnlock(memory);
+            }
+            GlobalFree(memory);
+            return false;
+        }
+        const bool copied = EmptyClipboard() != 0 && SetClipboardData(CF_UNICODETEXT, memory) != nullptr;
+        CloseClipboard();
+        if (!copied) {
+            text = static_cast<wchar_t*>(GlobalLock(memory));
+            if (text != nullptr) {
+                sodium_memzero(text, bytes);
+                GlobalUnlock(memory);
+            }
+            GlobalFree(memory);
+        }
+        return copied;
+    } catch (...) {
+        return false;
+    }
+#elif defined(__linux__)
+    // These commands are fixed constants; no user input is used to construct a
+    // command. If no platform clipboard bridge exists, fail instead of printing
+    // a password in the terminal.
+    const auto copyToCommand = [&secret](const char* command) noexcept {
+        FILE* pipe = popen(command, "w");
+        if (pipe == nullptr) return false;
+        const auto written = std::fwrite(secret.data(), 1, secret.size(), pipe);
+        const int status = pclose(pipe);
+        return written == secret.size() && status == 0;
+    };
+    std::error_code error;
+    constexpr const char* wslClip = "/mnt/c/Windows/System32/clip.exe";
+    if (std::filesystem::is_regular_file(wslClip, error) && !error) return copyToCommand(wslClip);
+    error.clear();
+    if (std::filesystem::is_regular_file("/usr/bin/wl-copy", error) && !error) return copyToCommand("/usr/bin/wl-copy");
+    error.clear();
+    if (std::filesystem::is_regular_file("/usr/bin/xclip", error) && !error) {
+        return copyToCommand("/usr/bin/xclip -selection clipboard -in");
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
 std::optional<std::uint64_t> parseUint64(std::string_view text) {
     if (text.empty()) return std::nullopt;
     std::uint64_t value = 0;
@@ -183,10 +270,42 @@ Options parseOptions(std::span<const std::string_view> arguments) {
     if (arguments.empty()) return {};
     if (arguments.size() == 1 && arguments[0] == "--help") return {true, "data"};
     if (arguments.size() == 2 && arguments[0] == "--data-dir" &&
-        validTextField(arguments[1], 1, 1024) && !arguments[1].starts_with("--")) {
+        validStorageDirectoryName(arguments[1]) && !arguments[1].starts_with("--")) {
         return {false, arguments[1]};
     }
     throw std::invalid_argument("Invalid command-line arguments");
+}
+
+void writeAuditEvent(const std::filesystem::path& dataDirectory, std::string_view event) noexcept {
+    // Event strings are application constants, not user input. Keep the whitelist
+    // here so log records remain valid JSON even if this function is misused later.
+    if (event != "vault_created" && event != "vault_create_failed" &&
+        event != "vault_unlock_succeeded" && event != "vault_unlock_failed" &&
+        event != "credential_added" && event != "credential_edited" &&
+        event != "credential_deleted" && event != "password_copy_succeeded" &&
+        event != "password_copy_failed" && event != "vault_save_failed" &&
+        event != "vault_storage_unavailable" &&
+        event != "vault_locked" && event != "application_exit") {
+        return;
+    }
+    try {
+        std::error_code error;
+        std::filesystem::create_directories(dataDirectory, error);
+        if (error) return;
+        std::ofstream output(dataDirectory / "audit.log", std::ios::binary | std::ios::app);
+        if (!output) return;
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
+        output << "{\"timestamp_unix\":" << seconds << ",\"event\":\"" << event << "\"}\n";
+        output.flush();
+#ifndef _WIN32
+        std::filesystem::permissions(dataDirectory / "audit.log",
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace, error);
+#endif
+    } catch (...) {
+        // Logging must not turn an operational failure into a crash.
+    }
 }
 
 int runFoundationMenu(std::istream& input, std::ostream& output) {

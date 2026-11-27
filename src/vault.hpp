@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace spm {
@@ -16,6 +17,7 @@ struct Credential {
 };
 
 struct VaultSession {
+    std::string account;
     SecureBuffer key;
     std::vector<Credential> credentials;
 };
@@ -24,14 +26,16 @@ class VaultManager {
 public:
     explicit VaultManager(std::filesystem::path dataDirectory);
 
-    bool exists() const;
-    void create(const SecureBuffer& masterPassword);
-    std::optional<VaultSession> unlock(const SecureBuffer& masterPassword) const;
+    bool exists(std::string_view account) const;
+    bool isAvailable(std::string_view account) const;
+    void create(std::string_view account, const SecureBuffer& masterPassword);
+    std::optional<VaultSession> unlock(std::string_view account, const SecureBuffer& masterPassword) const;
     void save(const VaultSession& session) const;
 
 private:
-    std::filesystem::path metadataPath() const;
-    std::filesystem::path vaultPath() const;
+    std::filesystem::path accountDirectory(std::string_view account) const;
+    std::filesystem::path metadataPath(std::string_view account) const;
+    std::filesystem::path vaultPath(std::string_view account) const;
     std::filesystem::path dataDirectory_;
 };
 
