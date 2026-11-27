@@ -22,6 +22,11 @@ public:
         if (data_ == nullptr) {
             throw std::bad_alloc();
         }
+        if (sodium_mlock(data_, capacity_) != 0) {
+            sodium_free(data_);
+            data_ = nullptr;
+            throw std::runtime_error("Secure memory unavailable");
+        }
         sodium_memzero(data_, capacity_);
     }
 

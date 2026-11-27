@@ -1,5 +1,13 @@
 # Password Manager: draft report
 
+Security review addendum: see [the finding register](security-review.md) for
+V01–V15, implemented fixes, regression coverage and remaining limitations.
+The implementation now binds re-authentication to session keys and storage
+snapshots, bounds verifier costs, rejects stale writes, requires authentication
+for record changes and uses account-bound v2 encryption on new saves. Legacy
+vaults upgrade on save. Claims below about exact duplicates are superseded:
+service/login pairs define duplicates without comparing passwords.
+
 ## Introduction
 
 This project is a local, terminal-based password manager written in C++20 for the ICS0022 Secure Programming course. Its purpose is to store credentials on one device without exposing saved passwords in ordinary terminal output. The application supports separate local account profiles. Each profile has an independently authenticated encrypted vault. Network synchronization, password recovery and sharing are intentionally outside the project scope.

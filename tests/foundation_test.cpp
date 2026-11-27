@@ -1,5 +1,6 @@
 #include "util.hpp"
 #include "vault.hpp"
+#include "storage_guard.hpp"
 #include <sodium.h>
 #include <array>
 #include <iostream>
@@ -191,6 +192,96 @@ void vaultAuthentication() {
     check(!deletionManager.isAvailable("delete_me"));
     check(!deletionManager.unlock("delete_me", password).has_value());
 }
+void securityRegression() {
+    TemporaryDirectory temporary;
+    const auto root = temporary.path / "data";
+    spm::VaultManager vault(root);
+    rejects<std::runtime_error>([&] { vault.create("weak", secret("123456789012")); });
+    rejects<std::runtime_error>([&] { vault.create("spaces", secret("            ")); });
+    auto password = secret("security regression password");
+    vault.create("alice", password);
+    auto first = vault.unlock("alice", password);
+    auto stale = vault.unlock("alice", password);
+    check(first.has_value() && stale.has_value());
+#ifndef _WIN32
+    {
+        spm::StorageLock locked(root / "accounts/alice");
+        rejects<std::runtime_error>([&] { vault.save(*first); });
+    }
+#endif
+    check(vault.reauthenticate(*first, password));
+    check(!vault.reauthenticate(*first, secret("incorrect password")));
+    vault.save(*first);
+    rejects<std::runtime_error>([&] { vault.save(*stale); });
+    check(!vault.reauthenticate(*stale, password));
+
+    spm::Credential entry;
+    entry.service = "example";
+    entry.login = "alice";
+    entry.password = secret("first-secret");
+    first->credentials.push_back(std::move(entry));
+    vault.save(*first);
+    spm::Credential duplicate;
+    duplicate.service = "example";
+    duplicate.login = "alice";
+    duplicate.password = secret("different-guess");
+    first->credentials.push_back(std::move(duplicate));
+    rejects<std::runtime_error>([&] { vault.save(*first); });
+    first->credentials.pop_back();
+
+    vault.create("bob", secret("another regression password"));
+    const auto alice = root / "accounts/alice";
+    const auto bob = root / "accounts/bob";
+    const auto metadata = contents(alice / "vault.meta");
+    std::filesystem::copy_file(alice / "vault.meta", bob / "vault.meta", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(alice / "vault.bin", bob / "vault.bin", std::filesystem::copy_options::overwrite_existing);
+    check(!vault.unlock("bob", password)); // New format binds the account name.
+
+    auto altered = metadata;
+    const auto parameter = altered.find("m=65536");
+    check(parameter != std::string::npos);
+    altered.replace(parameter, 7, "m=999999999");
+    { std::ofstream out(alice / "vault.meta"); out << altered; }
+    check(!vault.unlock("alice", password)); // Rejected before Argon2 execution.
+    { std::ofstream out(alice / "vault.meta"); out << metadata; }
+
+    // Replace both files with a valid vault having a different key, same account.
+    spm::VaultManager replacement(temporary.path / "replacement");
+    auto replacementPassword = secret("replacement master password");
+    replacement.create("alice", replacementPassword);
+    const auto replacementPath = temporary.path / "replacement/accounts/alice";
+    std::filesystem::copy_file(replacementPath / "vault.meta", alice / "vault.meta", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(replacementPath / "vault.bin", alice / "vault.bin", std::filesystem::copy_options::overwrite_existing);
+    check(vault.unlock("alice", replacementPassword).has_value());
+    check(!vault.reauthenticate(*first, replacementPassword));
+    // Construct a legacy empty vault fixture; the new reader must retain access.
+    auto legacy = replacement.unlock("alice", replacementPassword);
+    check(legacy.has_value());
+    std::array<unsigned char, 4> emptyPayload{};
+    std::array<unsigned char, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES> nonce{};
+    randombytes_buf(nonce.data(), nonce.size());
+    std::string legacyBytes = "SPMVLT01";
+    legacyBytes.append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
+    std::array<unsigned char, 4 + crypto_aead_xchacha20poly1305_ietf_ABYTES> cipher{};
+    unsigned long long length = 0;
+    constexpr std::string_view oldAd = "SPM-VAULT-1";
+    check(crypto_aead_xchacha20poly1305_ietf_encrypt(cipher.data(), &length, emptyPayload.data(), emptyPayload.size(),
+        reinterpret_cast<const unsigned char*>(oldAd.data()), oldAd.size(), nullptr, nonce.data(), legacy->key.data()) == 0);
+    legacyBytes.append(reinterpret_cast<const char*>(cipher.data()), cipher.size());
+    { std::ofstream out(replacementPath / "vault.bin", std::ios::binary); out << legacyBytes; }
+    legacy = replacement.unlock("alice", replacementPassword);
+    check(legacy.has_value());
+    replacement.save(*legacy);
+    check(contents(replacementPath / "vault.bin")[7] == '2');
+#ifndef _WIN32
+    const auto target = temporary.path / "sentinel";
+    { std::ofstream out(target); out << "unchanged"; }
+    std::filesystem::create_symlink(target, root / "audit.log");
+    spm::writeAuditEvent(root, "vault_created");
+    check(contents(target) == "unchanged");
+#endif
+}
+
 void logging() {
     TemporaryDirectory temporary;
     spm::writeAuditEvent(temporary.path, "vault_created");
@@ -216,6 +307,7 @@ int main(int argc, char** argv) {
         else if (suite == "cli") cli();
         else if (suite == "vault_authentication") vaultAuthentication();
         else if (suite == "logging") logging();
+        else if (suite == "security_regression") securityRegression();
         else throw std::invalid_argument("Unknown suite");
         std::cout << checks << " checks passed.\n";
         return 0;

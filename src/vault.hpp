@@ -20,6 +20,8 @@ struct VaultSession {
     std::string account;
     SecureBuffer key;
     std::vector<Credential> credentials;
+    std::string snapshot; // Encrypted bytes only; detects stale/replaced storage.
+    std::string metadataSnapshot;
 };
 
 class VaultManager {
@@ -30,7 +32,8 @@ public:
     bool isAvailable(std::string_view account) const;
     void create(std::string_view account, const SecureBuffer& masterPassword);
     std::optional<VaultSession> unlock(std::string_view account, const SecureBuffer& masterPassword) const;
-    void save(const VaultSession& session) const;
+    void save(VaultSession& session) const;
+    bool reauthenticate(const VaultSession& session, const SecureBuffer& password) const;
 
 private:
     std::filesystem::path accountDirectory(std::string_view account) const;

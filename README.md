@@ -4,6 +4,14 @@ A local terminal password manager for the ICS0022 Secure Programming course. It 
 
 ## Features
 
+Security review update: add, edit, delete and copy require the master password
+again. Duplicate service/login pairs are rejected regardless of password.
+Stale saves fail instead of overwriting another session's changes; lock and
+unlock again to reload. New vaults and saves use account-bound format v2.
+Old vaults remain readable and upgrade on save; back them up first, as older
+executables cannot open upgraded files. Linux/WSL is the verified release target.
+See [security review and remaining limitations](docs/security-review.md).
+
 - Create and unlock a local account vault with a master password.
 - Add, list, edit and delete credentials after unlocking.
 - Copy a selected password to the system clipboard after re-entering the master password, it is never printed in the terminal.

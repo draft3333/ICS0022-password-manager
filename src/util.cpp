@@ -1,4 +1,5 @@
 #include "util.hpp"
+#include "storage_guard.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -123,6 +124,7 @@ std::string readLine(std::istream& input, std::ostream& output, const std::strin
 }
 
 SecureBuffer readSecret(const std::string& prompt, std::size_t maxLen) {
+    SecureBuffer result(maxLen); // Allocate before disabling terminal echo.
     std::cout << prompt << std::flush;
 #ifdef _WIN32
     const HANDLE inputHandle = GetStdHandle(STD_INPUT_HANDLE);
@@ -145,7 +147,6 @@ SecureBuffer readSecret(const std::string& prompt, std::size_t maxLen) {
     }
 #endif
 
-    SecureBuffer result(maxLen);
     bool overflow = false;
     try {
         char character = 0;
@@ -290,21 +291,31 @@ void writeAuditEvent(const std::filesystem::path& dataDirectory, std::string_vie
     }
     try {
         std::error_code error;
+        rejectLinks(dataDirectory / "audit.log");
         std::filesystem::create_directories(dataDirectory, error);
         if (error) return;
-        std::ofstream output(dataDirectory / "audit.log", std::ios::binary | std::ios::app);
-        if (!output) return;
         const auto now = std::chrono::system_clock::now().time_since_epoch();
         const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
-        output << "{\"timestamp_unix\":" << seconds << ",\"event\":\"" << event << "\"}\n";
-        output.flush();
+        const std::string record = "{\"timestamp_unix\":" + std::to_string(seconds) + ",\"event\":\"" + std::string(event) + "\"}\n";
 #ifndef _WIN32
-        std::filesystem::permissions(dataDirectory / "audit.log",
-            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-            std::filesystem::perm_options::replace, error);
+        const int fd = ::open((dataDirectory / "audit.log").c_str(), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) throw std::runtime_error("Audit unavailable");
+        struct stat info{};
+        if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_uid != ::geteuid()) {
+            ::close(fd);
+            throw std::runtime_error("Audit unavailable");
+        }
+        const auto written = ::write(fd, record.data(), record.size());
+        const int closed = ::close(fd);
+        if (written != static_cast<ssize_t>(record.size()) || closed != 0) throw std::runtime_error("Audit unavailable");
+#else
+        std::ofstream output(dataDirectory / "audit.log", std::ios::binary | std::ios::app);
+        output << record;
+        output.flush();
+        if (!output) throw std::runtime_error("Audit unavailable");
 #endif
     } catch (...) {
-        // Logging must not turn an operational failure into a crash.
+        try { std::cerr << "Audit logging unavailable.\n"; } catch (...) {}
     }
 }
 
