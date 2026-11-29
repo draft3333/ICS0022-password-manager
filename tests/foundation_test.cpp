@@ -1,6 +1,7 @@
 #include "util.hpp"
 #include "vault.hpp"
 #include "storage_guard.hpp"
+#include "auth_limiter.hpp"
 #include <sodium.h>
 #include <array>
 #include <iostream>
@@ -282,18 +283,62 @@ void securityRegression() {
 #endif
 }
 
+void rateLimiting() {
+#ifndef _WIN32
+    TemporaryDirectory temporary;
+    const auto root = temporary.path / "data";
+    const std::array<std::uint64_t, 6> delays{2, 4, 8, 16, 30, 30};
+    std::uint64_t now = 1000;
+    for (const auto delay : delays) {
+        {
+            spm::AuthAttempt attempt(root, now);
+            check(attempt.allowed());
+            spm::AuthAttempt parallel(root, now);
+            check(!parallel.allowed());
+        } // Release OS lock; restart-equivalent reopening retains the counter.
+        {
+            spm::AuthAttempt early(root, now + delay - 1);
+            check(!early.allowed());
+        }
+        now += delay;
+    }
+    {
+        spm::AuthAttempt correct(root, now);
+        check(correct.allowed());
+        correct.succeeded();
+    }
+    {
+        spm::AuthAttempt next(root, now);
+        check(next.allowed()); // Success resets the counter.
+    }
+    check(contents(root / "auth.state") == "1 " + std::to_string(now + 2));
+    { std::ofstream corrupt(root / "auth.state"); corrupt << "bad state"; }
+    rejects<std::runtime_error>([&] { spm::AuthAttempt corrupt(root, now + 100); });
+    const auto linkedRoot = temporary.path / "linked";
+    std::filesystem::create_directory(linkedRoot);
+    std::filesystem::create_symlink(root / "auth.state", linkedRoot / "auth.state");
+    rejects<std::runtime_error>([&] { spm::AuthAttempt linked(linkedRoot, now); });
+#endif
+}
+
 void logging() {
     TemporaryDirectory temporary;
     spm::writeAuditEvent(temporary.path, "vault_created");
     spm::writeAuditEvent(temporary.path, "credential_added");
     spm::writeAuditEvent(temporary.path, "password_copy_succeeded");
     spm::writeAuditEvent(temporary.path, "not-an-allowed-event");
+    spm::writeAuditEvent(temporary.path, "private-secret\"}\n{\"injected\":true}");
+    spm::writeAuditEvent(temporary.path, "authentication_throttled");
+    spm::writeAuditEvent(temporary.path, "reauthentication_failed");
     const auto audit = contents(temporary.path / "audit.log");
     check(audit.find("\"timestamp_unix\":") != std::string::npos);
     check(audit.find("\"event\":\"vault_created\"") != std::string::npos);
     check(audit.find("\"event\":\"password_copy_succeeded\"") != std::string::npos);
     check(audit.find("credential password 123") == std::string::npos);
     check(audit.find("correct master password") == std::string::npos);
+    check(audit.find("private-secret") == std::string::npos);
+    check(audit.find("injected") == std::string::npos);
+    check(audit.find("authentication_throttled") != std::string::npos);
 }
 }
 int main(int argc, char** argv) {
@@ -308,6 +353,7 @@ int main(int argc, char** argv) {
         else if (suite == "vault_authentication") vaultAuthentication();
         else if (suite == "logging") logging();
         else if (suite == "security_regression") securityRegression();
+        else if (suite == "rate_limiting") rateLimiting();
         else throw std::invalid_argument("Unknown suite");
         std::cout << checks << " checks passed.\n";
         return 0;

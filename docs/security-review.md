@@ -1,5 +1,23 @@
 # Security review and remediation
 
+## Final submission check (29 November 2026)
+
+An explicit rate limiter was missing despite the Argon2id cost. The CLI now
+shares a persistent authentication gate across unlock and record actions in
+one data directory. Failed attempts reserve a 2/4/8/16/30-second cooldown before
+hashing; success resets it. An OS file lock serializes attempts, and normal
+restart retains the state. Invalid state fails closed. A user who controls the
+local files/clock or attacks a copied vault can bypass this gate; it is not an
+offline brute-force defence. Native Windows authentication fails closed; this
+release targets Linux/WSL.
+
+All production output sites were reviewed. Errors and log events contain no
+passwords, keys, credential fields, exception details or file paths. Clipboard
+helper stdout/stderr are suppressed. Logs retain timestamps/event types, and
+the authenticated list intentionally shows service/login summaries. PTY tests
+exercise failed re-authentication, shared cooldown, restart, recovery, hidden
+input and absence of dummy secrets from output and parsed JSON logs.
+
 This register tracks the external review V01–V15. Severity depends on attacker
 access; passing functional tests does not establish that all security threats
 are mitigated. The earlier claim that Checkpoint 3 was fully secure was too broad.

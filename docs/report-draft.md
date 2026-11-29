@@ -1,5 +1,13 @@
 # Password Manager: draft report
 
+Final validation (29 November 2026): persistent CLI authentication throttling
+now covers unlock and record-action re-authentication, with 2/4/8/16/30-second
+cooldowns. Fixed application errors and allow-listed JSON events exclude secret
+values and internal exception details. PTY integration tests verify hidden input,
+throttling across actions and restart, recovery, and output/log confidentiality.
+This limits guessing through the program; copied-file offline attacks still
+depend on Argon2id and master-password strength. Linux/WSL is the release target.
+
 Security review addendum: see [the finding register](security-review.md) for
 V01–V15, implemented fixes, regression coverage and remaining limitations.
 The implementation now binds re-authentication to session keys and storage

@@ -242,12 +242,12 @@ bool copySecretToClipboard(const SecureBuffer& secret) noexcept {
     };
     std::error_code error;
     constexpr const char* wslClip = "/mnt/c/Windows/System32/clip.exe";
-    if (std::filesystem::is_regular_file(wslClip, error) && !error) return copyToCommand(wslClip);
+    if (std::filesystem::is_regular_file(wslClip, error) && !error) return copyToCommand("/mnt/c/Windows/System32/clip.exe >/dev/null 2>/dev/null");
     error.clear();
-    if (std::filesystem::is_regular_file("/usr/bin/wl-copy", error) && !error) return copyToCommand("/usr/bin/wl-copy");
+    if (std::filesystem::is_regular_file("/usr/bin/wl-copy", error) && !error) return copyToCommand("/usr/bin/wl-copy >/dev/null 2>/dev/null");
     error.clear();
     if (std::filesystem::is_regular_file("/usr/bin/xclip", error) && !error) {
-        return copyToCommand("/usr/bin/xclip -selection clipboard -in");
+        return copyToCommand("/usr/bin/xclip -selection clipboard -in >/dev/null 2>/dev/null");
     }
     return false;
 #else
@@ -286,6 +286,7 @@ void writeAuditEvent(const std::filesystem::path& dataDirectory, std::string_vie
         event != "credential_deleted" && event != "password_copy_succeeded" &&
         event != "password_copy_failed" && event != "vault_save_failed" &&
         event != "vault_storage_unavailable" &&
+        event != "authentication_throttled" && event != "reauthentication_succeeded" && event != "reauthentication_failed" &&
         event != "vault_locked" && event != "application_exit") {
         return;
     }

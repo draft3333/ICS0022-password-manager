@@ -1,5 +1,6 @@
 #include "util.hpp"
 #include "vault.hpp"
+#include "auth_limiter.hpp"
 
 #include <sodium.h>
 
@@ -24,10 +25,19 @@ bool sameCredential(const spm::Credential& left, const spm::Credential& right) {
     return left.service == right.service && left.login == right.login;
 }
 
-bool authorize(spm::VaultManager& vault, const spm::VaultSession& session) {
+bool authorize(spm::VaultManager& vault, const spm::VaultSession& session, const std::filesystem::path& dataDirectory) {
     auto password = spm::readSecret("Master password: ", spm::MAX_MASTER_PASSWORD);
+    spm::AuthAttempt attempt(dataDirectory);
+    if (!attempt.allowed()) {
+        password.clear();
+        spm::writeAuditEvent(dataDirectory, "authentication_throttled");
+        std::cout << "Authentication temporarily unavailable. Wait and try again.\n";
+        return false;
+    }
     const bool allowed = vault.reauthenticate(session, password);
     password.clear();
+    if (allowed) attempt.succeeded();
+    spm::writeAuditEvent(dataDirectory, allowed ? "reauthentication_succeeded" : "reauthentication_failed");
     if (!allowed) std::cout << "Authentication failed or vault changed. Lock and unlock again.\n";
     return allowed;
 }
@@ -89,7 +99,7 @@ bool persist(spm::VaultManager& vault, spm::VaultSession& session, const std::fi
 }
 
 void addCredential(spm::VaultManager& vault, spm::VaultSession& session, const std::filesystem::path& dataDirectory) {
-    if (!authorize(vault, session)) return;
+    if (!authorize(vault, session, dataDirectory)) return;
     auto service = spm::readLine(std::cin, std::cout, "Service: ", spm::MAX_SERVICE);
     auto login = spm::readLine(std::cin, std::cout, "Login: ", spm::MAX_LOGIN);
     auto password = spm::readSecret("Credential password: ", spm::MAX_CREDENTIAL_PASSWORD);
@@ -113,7 +123,7 @@ void addCredential(spm::VaultManager& vault, spm::VaultSession& session, const s
 }
 
 void editCredential(spm::VaultManager& vault, spm::VaultSession& session, const std::filesystem::path& dataDirectory) {
-    if (!authorize(vault, session)) return;
+    if (!authorize(vault, session, dataDirectory)) return;
     const auto selected = chooseCredential(session);
     if (!selected) return;
     std::cout << "Leave a text field or the password blank to keep its current value.\n";
@@ -145,7 +155,7 @@ void editCredential(spm::VaultManager& vault, spm::VaultSession& session, const 
 }
 
 void deleteCredential(spm::VaultManager& vault, spm::VaultSession& session, const std::filesystem::path& dataDirectory) {
-    if (!authorize(vault, session)) return;
+    if (!authorize(vault, session, dataDirectory)) return;
     const auto selected = chooseCredential(session);
     if (!selected) return;
     const auto confirmation = spm::readLine(std::cin, std::cout, "Type DELETE to confirm: ", 16);
@@ -165,7 +175,7 @@ void copyCredentialPassword(spm::VaultManager& vault, const spm::VaultSession& s
     const auto selected = chooseCredential(session);
     if (!selected) return;
     std::cout << "Re-enter the master password to copy this password.\n";
-    if (!authorize(vault, session)) {
+    if (!authorize(vault, session, dataDirectory)) {
         spm::writeAuditEvent(dataDirectory, "password_copy_failed");
         std::cout << "Unable to copy password.\n";
         return;
@@ -259,8 +269,20 @@ int runApplication(const std::filesystem::path& dataDirectory) {
                 const auto account = readAccount();
                 if (!account) continue;
                 auto password = spm::readSecret("Master password: ", spm::MAX_MASTER_PASSWORD);
-                auto session = vault.unlock(*account, password);
-                password.clear();
+                // Scope the gate to authentication, not the unlocked menu.
+                std::optional<spm::VaultSession> session;
+                {
+                    spm::AuthAttempt attempt(dataDirectory);
+                    if (!attempt.allowed()) {
+                        password.clear();
+                        spm::writeAuditEvent(dataDirectory, "authentication_throttled");
+                        std::cout << "Authentication temporarily unavailable. Wait and try again.\n";
+                        continue;
+                    }
+                    session = vault.unlock(*account, password);
+                    password.clear();
+                    if (session) attempt.succeeded();
+                }
                 if (!session) {
                     spm::writeAuditEvent(dataDirectory, "vault_unlock_failed");
                     std::cout << "Unable to unlock vault.\n";
